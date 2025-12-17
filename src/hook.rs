@@ -15,7 +15,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 /// Timeout for blocking key events, measured in milliseconds.
@@ -151,14 +152,6 @@ pub fn start() -> KeyboardHook {
     }
 }
 
-/// Updates global keyboard state for given virtual key code.
-fn update_keyboard_state(vk_code: u16) {
-    let mutex = KEYBOARD_STATE.get();
-    let mut keyboard = mutex.unwrap().lock().unwrap();
-    keyboard.sync();
-    keyboard.keydown(vk_code);
-}
-
 /// Sends a keydown and keyup event for Unassigned Virtual Key 0xE8.
 unsafe fn send_silent_key() {
     let inputs = [
@@ -206,16 +199,38 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
         match event_type {
             // We only care about key down events
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 // Clear the actions channel of any previous action
                 while let Ok(_) = response_rx.try_recv() {}
-                update_keyboard_state(vk_code);
-                event_tx
-                    .send(KeyboardEvent::KeyDown {
-                        vk_code,
-                        keyboard_state: *KEYBOARD_STATE.get().unwrap().lock().unwrap(),
-                    })
-                    .unwrap();
+
+                // Updates global keyboard state for given virtual key code & send library message.
+                {
+                    let mutex = KEYBOARD_STATE.get();
+                    let mut keyboard_state = mutex.unwrap().lock().unwrap();
+                    keyboard_state.sync();
+
+                    match event_type {
+                        WM_KEYDOWN | WM_SYSKEYDOWN => {
+                            keyboard_state.keydown(vk_code);
+                            event_tx
+                                .send(KeyboardEvent::KeyDown {
+                                    vk_code,
+                                    keyboard_state: *keyboard_state,
+                                })
+                                .unwrap();
+                        }
+                        WM_KEYUP | WM_SYSKEYUP => {
+                            keyboard_state.keyup(vk_code);
+                            event_tx
+                                .send(KeyboardEvent::KeyUp {
+                                    key_code: vk_code,
+                                    keyboard_state: *keyboard_state,
+                                })
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                };
 
                 // Wait for response on how to handle event
                 if let Ok(action) = response_rx.recv_timeout(TIMEOUT) {
